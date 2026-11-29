@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="ko">
 <head>
+  <meta name="release-id" content="__WORKER_RELEASE_ID__">
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BOOKING 1000 SEATS COMPETITION</title>
@@ -594,6 +595,7 @@
     <div class="modal-error" id="claim-error" role="alert"></div>
     <div class="modal-btns">
       <button type="submit" class="btn btn-start" id="submit-claim" disabled><span>신청</span></button>
+      <button type="button" class="btn btn-start" id="reload-claim-page" hidden><span>새로고침</span></button>
       <button type="button" class="btn btn-cancel" id="cancel-claim" autofocus><span>취소</span></button>
     </div>
   </form>
@@ -675,6 +677,7 @@
   let adminAction = null;
   const adminActionPendingMessage = "게임 상태를 변경하는 중…";
   const byId = (id) => document.getElementById(id);
+  const pageReleaseId = document.querySelector('meta[name="release-id"]').content;
   const adminButtons = document.querySelectorAll("[data-admin-action]");
   const resetDialog = byId("reset-modal");
 
@@ -839,7 +842,10 @@
     const res = await fetch(path, { method, headers, body: body && JSON.stringify(body), signal });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw Object.assign(new Error(data.error || "요청에 실패했습니다. 다시 시도하세요."), { status: res.status });
+      throw Object.assign(new Error(data.error || "요청에 실패했습니다. 다시 시도하세요."), {
+        status: res.status,
+        code: data.code
+      });
     }
     return data;
   }
@@ -1068,9 +1074,6 @@
   function loadTurnstile() {
     if (!turnstileAssets) {
       turnstileAssets = (async () => {
-        const res = await fetch("/config");
-        const config = await res.json();
-        if (!res.ok || !config.turnstileSiteKey) throw new Error("사람 확인이 아직 설정되지 않았습니다.");
         if (!window.turnstile) {
           await new Promise((resolve, reject) => {
             const script = document.createElement("script");
@@ -1083,7 +1086,6 @@
             document.head.appendChild(script);
           });
         }
-        return config.turnstileSiteKey;
       })().catch((error) => {
         turnstileAssets = null;
         throw error;
@@ -1138,6 +1140,8 @@
     pendingSeat = selection;
     byId("claim-title").textContent = `${idx + 1}번 좌석 신청`;
     byId("claim-error").textContent = "";
+    byId("reload-claim-page").hidden = true;
+    byId("submit-claim").hidden = false;
     setClaimToken("", "", true);
     byId("claim-modal").showModal();
 
@@ -1146,10 +1150,20 @@
     };
 
     try {
-      const sitekey = await loadTurnstile();
+      const res = await fetch("/config", { cache: "no-store" });
+      if (!res.ok) throw new Error("사이트 버전을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.");
+      const { releaseId, turnstileSiteKey } = await res.json();
+      if (pendingSeat !== selection) return;
+      if (!releaseId) throw new Error("사이트 버전을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.");
+      if (pageReleaseId !== releaseId) {
+        showClaimUpdate();
+        return;
+      }
+      if (!turnstileSiteKey) throw new Error("사람 확인이 아직 설정되지 않았습니다.");
+      await loadTurnstile();
       if (pendingSeat !== selection) return;
       claimWidget = window.turnstile.render("#claim-check", {
-        sitekey,
+        sitekey: turnstileSiteKey,
         action: "seat_claim",
         appearance: "interaction-only",
         size: byId("claim-check").clientWidth < 300 ? "compact" : "normal",
@@ -1194,6 +1208,18 @@
     byId("claim-modal").close();
   }
 
+  function showClaimUpdate() {
+    if (claimWidget !== null) window.turnstile.remove(claimWidget);
+    claimWidget = null;
+    setClaimToken("");
+    byId("submit-claim").hidden = true;
+    byId("claim-error").textContent = "사이트가 업데이트되었습니다. 새로고침 후 다시 신청해 주세요.";
+    const reloadButton = byId("reload-claim-page");
+    reloadButton.hidden = false;
+    reloadButton.focus();
+  }
+
+  byId("reload-claim-page").addEventListener("click", () => window.location.reload());
   byId("cancel-claim").addEventListener("click", closeClaimModal);
   byId("claim-modal").addEventListener("cancel", (event) => {
     event.preventDefault();
@@ -1226,12 +1252,16 @@
     byId("cancel-claim").disabled = true;
     byId("claim-error").textContent = "";
     try {
-      await accountRequest(user, "/claim", "POST", { seatId, turnstileToken });
+      await accountRequest(user, "/claim", "POST", { seatId, turnstileToken, releaseId: pageReleaseId });
       if (pendingSeat !== selection) return;
       closeClaimModal();
       byId("account-notice").textContent = `${seatId + 1}번 좌석을 신청했습니다.`;
     } catch (error) {
       if (pendingSeat !== selection) return;
+      if (error.code === "UPDATE_REQUIRED") {
+        showClaimUpdate();
+        return;
+      }
       byId("claim-error").textContent = error.message;
     } finally {
       claimInProgress = false;

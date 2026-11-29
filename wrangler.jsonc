@@ -2,6 +2,9 @@
   "name": "macro-classroom",
   "main": "worker.js",
   "compatibility_date": "2024-01-01",
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
+  },
   "account_id": "1e10fd41f03279797ffa08ce7df69d95",
   "vars": {
     "FIREBASE_PROJECT_ID": "wonjongwoongbabu",

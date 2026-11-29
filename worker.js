@@ -13,16 +13,17 @@ const PARTICIPANT_EMAILS_PATH = 'participantEmails';
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    const releaseId = env.CF_VERSION_METADATA?.id;
     try {
       if (request.method === 'GET' && url.pathname === '/config') {
-        return json({ turnstileSiteKey: env.TURNSTILE_SITE_KEY || '' });
+        return json({ releaseId, turnstileSiteKey: env.TURNSTILE_SITE_KEY || '' });
       }
       const syncProfile = request.method === 'POST' && url.pathname === '/profile/sync';
       if (syncProfile || (url.pathname === '/profile' && ['GET', 'PUT'].includes(request.method))) {
         return await handleProfile(request, env, ctx, syncProfile);
       }
       if (request.method === 'POST' && url.pathname === '/claim') {
-        return await handleClaim(request, env, ctx, url.hostname);
+        return await handleClaim(request, env, ctx, url.hostname, releaseId);
       }
       if ((request.method === 'POST' && (url.pathname === '/admin/verify' || Object.hasOwn(ADMIN_ACTIONS, url.pathname))) ||
           (request.method === 'GET' && url.pathname === '/admin/leaderboard-emails')) {
@@ -33,7 +34,9 @@ export default {
     }
 
     if (request.method === 'GET' && url.pathname === '/') {
-      return new Response(HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      return new Response(HTML.replace('__WORKER_RELEASE_ID__', releaseId ?? ''), {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
+      });
     }
     return error('요청한 경로를 찾을 수 없습니다.', 404);
   }
@@ -158,8 +161,13 @@ async function handleProfile(request, env, ctx, syncProfile) {
   return json({ profile });
 }
 
-async function handleClaim(request, env, ctx, hostname) {
-  const { seatId, turnstileToken } = (await request.json().catch(() => null)) ?? {};
+async function handleClaim(request, env, ctx, hostname, releaseId) {
+  if (!releaseId) return error('사이트 버전을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.', 503);
+
+  const { seatId, turnstileToken, releaseId: pageReleaseId } = (await request.json().catch(() => null)) ?? {};
+  if (pageReleaseId !== releaseId) {
+    return json({ code: 'UPDATE_REQUIRED', error: '사이트가 업데이트되었습니다. 새로고침 후 다시 신청해 주세요.' }, 409);
+  }
   if (!Number.isInteger(seatId) || seatId < 0 || seatId >= SEAT_COUNT) {
     return error('유효한 좌석을 선택하세요.', 400);
   }
