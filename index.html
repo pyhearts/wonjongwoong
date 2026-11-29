@@ -361,7 +361,8 @@
       color: #a1c6a9;
       font-size: 0.85rem;
     }
-    #claim-loading:not(:empty) { margin: 8px 0; }
+    #claim-loading.is-loading, #claim-loading:has(span:not(:empty)) { margin: 8px 0; }
+    #claim-loading .visually-hidden { position: absolute; clip-path: inset(50%); }
     #claim-loading.is-loading::before {
       content: "";
       width: 18px;
@@ -374,7 +375,7 @@
     }
     @keyframes claim-spin { to { transform: rotate(360deg); } }
     @media (prefers-reduced-motion: reduce) {
-      #claim-loading.is-loading::before { content: none; animation: none; }
+      #claim-loading.is-loading::before { animation: none; }
     }
     .modal label { display: block; margin-bottom: 5px; }
     .modal input[type="color"] { height: 42px; padding: 4px; cursor: pointer; }
@@ -589,11 +590,10 @@
   <form id="claim-form">
     <h2 id="claim-title">좌석 신청</h2>
     <div id="claim-check"></div>
-    <p id="claim-loading" role="status"></p>
+    <p id="claim-loading" role="status"><span id="claim-status-message"></span></p>
     <div class="modal-error" id="claim-error" role="alert"></div>
     <div class="modal-btns">
-      <button type="button" class="btn btn-start" id="start-claim-check"><span>사람 확인 시작</span></button>
-      <button type="submit" class="btn btn-start" id="submit-claim" disabled hidden><span>신청</span></button>
+      <button type="submit" class="btn btn-start" id="submit-claim" disabled><span>신청</span></button>
       <button type="button" class="btn btn-cancel" id="cancel-claim" autofocus><span>취소</span></button>
     </div>
   </form>
@@ -655,7 +655,7 @@
   // ---- 상태 ----
   let seats     = {};   // { "0": { name, color }, ... }
   let isActive  = false;
-  let pendingSeat = null;
+  let pendingSeat = null;  // 클릭한 좌석 번호
   let profile = null;
   let profileLoading = false;
   let profileLoadFailed = false;
@@ -1105,7 +1105,7 @@
     onSeatClick(idx);
   }
 
-  function onSeatClick(idx) {
+  async function onSeatClick(idx) {
     if (!isActive || seats[idx] || pendingSeat !== null || claimInProgress) return;
     if (!authReady) {
       byId("account-notice").textContent = "로그인 상태를 확인하는 중입니다.";
@@ -1134,19 +1134,12 @@
       return;
     }
     setAccountPanel(false);
-    pendingSeat = { seatId: idx, user };
+    const selection = { seatId: idx, user };
+    pendingSeat = selection;
     byId("claim-title").textContent = `${idx + 1}번 좌석 신청`;
     byId("claim-error").textContent = "";
+    setClaimToken("", "", true);
     byId("claim-modal").showModal();
-  }
-
-  byId("start-claim-check").addEventListener("click", async () => {
-    const selection = pendingSeat;
-    if (!selection || claimInProgress || byId("start-claim-check").hidden) return;
-    byId("start-claim-check").hidden = true;
-    byId("submit-claim").hidden = false;
-    byId("claim-error").textContent = "";
-    setClaimToken("", "사람 확인 중…", true);
 
     const updateVerification = (token, message, loading) => {
       if (pendingSeat === selection && !claimInProgress) setClaimToken(token, message, loading);
@@ -1163,10 +1156,10 @@
         callback: (token) => updateVerification(token),
         "before-interactive-callback": () => updateVerification("", "사람 확인을 완료해 주세요."),
         "after-interactive-callback": () => {
-          if (!claimToken) updateVerification("", "사람 확인 중…", true);
+          if (!claimToken) updateVerification("", "", true);
         },
-        "expired-callback": () => updateVerification("", "사람 확인 중…", true),
-        "timeout-callback": () => updateVerification("", "사람 확인 중…", true),
+        "expired-callback": () => updateVerification("", "", true),
+        "timeout-callback": () => updateVerification("", "", true),
         "unsupported-callback": () => updateVerification("", "이 브라우저에서는 사람 확인을 사용할 수 없습니다."),
         "error-callback": () => {
           updateVerification("", "사람 확인에 실패했습니다. 문제가 계속되면 신청 창을 다시 열어 주세요.");
@@ -1175,31 +1168,29 @@
       });
     } catch (error) {
       if (pendingSeat === selection) {
-        resetClaimCheck();
+        setClaimToken("");
         byId("claim-error").textContent = error.message || "사람 확인을 불러오지 못했습니다.";
       }
     }
-  });
+  }
 
   function setClaimToken(token, message = "", loading = false) {
     claimToken = token;
     const status = byId("claim-loading");
-    if (status.textContent !== message) status.textContent = message;
+    const statusMessage = byId("claim-status-message");
+    const verificationLoading = loading && !message;
+    const announcement = verificationLoading ? "사람 확인 중…" : message;
+    statusMessage.classList.toggle("visually-hidden", verificationLoading);
+    if (statusMessage.textContent !== announcement) statusMessage.textContent = announcement;
     status.classList.toggle("is-loading", loading);
     byId("submit-claim").disabled = claimInProgress || !token;
   }
 
-  function resetClaimCheck() {
+  function closeClaimModal() {
+    pendingSeat = null;
     if (claimWidget !== null) window.turnstile.remove(claimWidget);
     claimWidget = null;
     setClaimToken("");
-    byId("start-claim-check").hidden = false;
-    byId("submit-claim").hidden = true;
-  }
-
-  function closeClaimModal() {
-    pendingSeat = null;
-    resetClaimCheck();
     byId("claim-modal").close();
   }
 
@@ -1246,7 +1237,10 @@
       claimInProgress = false;
       byId("cancel-claim").disabled = false;
     }
-    if (pendingSeat === selection) resetClaimCheck();
+    if (pendingSeat === selection) {
+      setClaimToken("", "", true);
+      if (claimWidget !== null) window.turnstile.reset(claimWidget);
+    }
   });
 
   function remainingAdminTime(session) {
