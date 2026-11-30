@@ -6,6 +6,14 @@
     "binding": "CF_VERSION_METADATA"
   },
   "account_id": "1e10fd41f03279797ffa08ce7df69d95",
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT_CLAIMS", "class_name": "AccountClaims" }
+    ]
+  },
+  "migrations": [
+    { "tag": "account-claims-v1", "new_sqlite_classes": ["AccountClaims"] }
+  ],
   "vars": {
     "FIREBASE_PROJECT_ID": "wonjongwoongbabu",
     "FIREBASE_API_KEY": "AIzaSyAUeQxLxbMrVCgQiNvlFlMYXaZfdgDSC1M",

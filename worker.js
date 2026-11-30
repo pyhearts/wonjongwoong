@@ -1,4 +1,5 @@
 import HTML from './index.html';
+import { DurableObject } from 'cloudflare:workers';
 
 const ADMIN_ACTIONS = {
   '/start': { gameActive: true },
@@ -8,6 +9,17 @@ const ADMIN_ACTIONS = {
 const SEAT_COUNT = 1000;
 const CLAIM_ACTION = 'seat_claim';
 const PARTICIPANT_EMAILS_PATH = 'participantEmails';
+const QUIZ_THRESHOLD = 5;
+const QUIZ_LIFETIME_MS = 2 * 60 * 1000;
+const QUIZ_RESTART = '좌석을 선택해 다시 신청해 주세요.';
+const QUIZ_QUESTIONS = [
+  { type: 'text', prompt: '1 + 1은?', answers: ['2'] },
+  { type: 'text', prompt: '대한민국의 수도는?', answers: ['서울', '서울시', '서울특별시'] },
+  { type: 'ox', prompt: '1년은 12개월이다.', options: ['O', 'X'], answers: ['o'] },
+  { type: 'ox', prompt: '4 + 4는 9이다.', options: ['O', 'X'], answers: ['x'] },
+  { type: 'choice', prompt: '일주일은 며칠인가요?', options: ['3일', '5일', '6일', '7일', '10일'], answers: ['7일'] },
+  { type: 'choice', prompt: '다음 중 과일은 무엇인가요?', options: ['연필', '사과', '의자', '책', '신발'], answers: ['사과'] }
+];
 
 export default {
   async fetch(request, env, ctx) {
@@ -187,17 +199,22 @@ async function handleProfile(request, env, ctx, syncProfile) {
 async function handleClaim(request, env, ctx, hostname, releaseId) {
   if (!releaseId) return error('사이트 버전을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.', 503);
 
-  const { seatId, turnstileToken, releaseId: pageReleaseId } = (await request.json().catch(() => null)) ?? {};
+  const { seatId, turnstileToken, quizId, answer, releaseId: pageReleaseId } = (await request.json().catch(() => null)) ?? {};
   if (pageReleaseId !== releaseId) {
     return json({ code: 'UPDATE_REQUIRED', error: '사이트가 업데이트되었습니다. 새로고침 후 다시 신청해 주세요.' }, 409);
   }
   if (!Number.isInteger(seatId) || seatId < 0 || seatId >= SEAT_COUNT) {
     return error('유효한 좌석을 선택하세요.', 400);
   }
-  if (typeof turnstileToken !== 'string' || !turnstileToken.trim() || turnstileToken.length > 2048) {
+  const answeringQuiz = quizId !== undefined || answer !== undefined;
+  if (answeringQuiz && (typeof quizId !== 'string' || !/^[0-9a-f-]{36}$/.test(quizId) ||
+      typeof answer !== 'string' || !answer.trim() || answer.length > 80 || turnstileToken !== undefined)) {
+    return error('유효한 답을 입력해 주세요.', 400);
+  }
+  if (!answeringQuiz && (typeof turnstileToken !== 'string' || !turnstileToken.trim() || turnstileToken.length > 2048)) {
     return error('사람 확인을 완료한 뒤 신청하세요.', 400);
   }
-  if (!env.TURNSTILE_SECRET_KEY || !env.TURNSTILE_SITE_KEY) {
+  if (!answeringQuiz && (!env.TURNSTILE_SECRET_KEY || !env.TURNSTILE_SITE_KEY)) {
     return error('사람 확인 설정을 사용할 수 없습니다.', 503);
   }
 
@@ -209,23 +226,37 @@ async function handleClaim(request, env, ctx, hostname, releaseId) {
   const profile = readProfile(await profileRes.json());
   if (!profile) return error('계정 설정에서 닉네임과 색상을 먼저 저장하세요.', 422);
 
-  const verifyRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',
-    jsonRequest('POST', { secret: env.TURNSTILE_SECRET_KEY, response: turnstileToken }));
-  if (!verifyRes.ok) return error('사람 확인 서비스에 연결하지 못했습니다.', 502);
-  const verification = await verifyRes.json();
-  if (verification.success !== true ||
-      verification.action !== CLAIM_ACTION || verification.hostname !== hostname) {
-    return error('사람 확인에 실패했습니다. 다시 확인한 뒤 신청하세요.', 403);
+  if (!answeringQuiz) {
+    const verifyRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',
+      jsonRequest('POST', { secret: env.TURNSTILE_SECRET_KEY, response: turnstileToken }));
+    if (!verifyRes.ok) return error('사람 확인 서비스에 연결하지 못했습니다.', 502);
+    const verification = await verifyRes.json();
+    if (verification.success !== true || verification.action !== CLAIM_ACTION || verification.hostname !== hostname) {
+      return error('사람 확인에 실패했습니다. 다시 확인한 뒤 신청하세요.', 403);
+    }
   }
 
+  const account = env.ACCOUNT_CLAIMS.get(env.ACCOUNT_CLAIMS.idFromName(user.uid));
+  const result = await account.fetch('https://claims.internal/',
+    jsonRequest('POST', { uid: user.uid, seatId, profile, releaseId, quizId, answer }));
+  if (result.ok) ctx.waitUntil(saveParticipantEmail(env, user));
+  return result;
+}
+
+async function requireActiveGame(env) {
   const activeRes = await fetch(databaseUrl(env, 'gameActive'));
   if (!activeRes.ok) return error('게임 상태를 확인하지 못했습니다.', 502);
   if (await activeRes.json() !== true) return error('게임이 진행 중일 때 신청할 수 있습니다.', 403);
+  return null;
+}
 
+async function reserveSeat(env, { uid, seatId, profile }) {
+  const inactive = await requireActiveGame(env);
+  if (inactive) return inactive;
   const seat = {
     name: profile.nickname,
     color: profile.color,
-    playerId: user.uid,
+    playerId: uid,
     claimedAt: { '.sv': 'timestamp' }
   };
   const result = await fetch(databaseUrl(env, `seats/${seatId}`), {
@@ -234,8 +265,68 @@ async function handleClaim(request, env, ctx, hostname, releaseId) {
   });
   if (result.status === 412) return error('이미 신청된 좌석입니다.', 409);
   if (!result.ok) return error('좌석을 저장하지 못했습니다.', 502);
-  ctx.waitUntil(saveParticipantEmail(env, user));
   return json({ success: true });
+}
+
+function randomIndex(size) {
+  const sample = new Uint32Array(1);
+  const limit = 2 ** 32 - (2 ** 32 % size);
+  do {
+    crypto.getRandomValues(sample);
+  } while (sample[0] >= limit);
+  return sample[0] % size;
+}
+
+export class AccountClaims extends DurableObject {
+  #queue = Promise.resolve();
+
+  async fetch(request) {
+    const claim = await request.json();
+    // Keep the count, draw, and seat write in order for this account.
+    const result = this.#queue.then(() => this.#claim(claim));
+    this.#queue = result.catch(() => {});
+    return result;
+  }
+
+  async #claim(claim) {
+    const { uid, seatId, releaseId, quizId, answer } = claim;
+    const response = await fetch(databaseUrl(this.env, 'seats'));
+    if (!response.ok) return error('계정의 예약 횟수를 확인하지 못했습니다.', 502);
+
+    const bookings = Object.entries(await response.json() ?? {}).filter(([, seat]) => seat?.playerId === uid);
+    if (quizId === undefined && bookings.length < QUIZ_THRESHOLD) return reserveSeat(this.env, claim);
+
+    const fingerprint = JSON.stringify(bookings.map(([key, seat]) => [key, seat.claimedAt ?? null]));
+    const stored = await this.ctx.storage.get('draw');
+    const state = stored?.fingerprint === fingerprint ? stored : null;
+
+    if (quizId !== undefined) {
+      const quiz = state?.quiz;
+      if (!quiz || quiz.id !== quizId || quiz.seatId !== seatId || quiz.releaseId !== releaseId || quiz.expiresAt <= Date.now()) {
+        return json({ code: 'QUIZ_RESTART', error: `문제가 만료되었거나 신청이 변경되었습니다. ${QUIZ_RESTART}` }, 409);
+      }
+      await this.ctx.storage.put('draw', { ...state, quiz: null });
+      const normalized = answer.normalize('NFKC').trim().toLowerCase();
+      if (QUIZ_QUESTIONS[quiz.questionIndex].answers.includes(normalized)) return reserveSeat(this.env, claim);
+      return json({ code: 'QUIZ_INCORRECT', error: `정답이 아닙니다. ${QUIZ_RESTART}` }, 422);
+    }
+
+    const draw = state ?? { fingerprint, required: randomIndex(3) === 0, quiz: null };
+    if (!state) await this.ctx.storage.put('draw', draw);
+    if (!draw.required) return reserveSeat(this.env, claim);
+
+    const inactive = await requireActiveGame(this.env);
+    if (inactive) return inactive;
+    const seat = await fetch(databaseUrl(this.env, `seats/${seatId}`));
+    if (!seat.ok) return error('좌석 상태를 확인하지 못했습니다.', 502);
+    if (await seat.json() !== null) return error('이미 신청된 좌석입니다.', 409);
+
+    const questionIndex = randomIndex(QUIZ_QUESTIONS.length);
+    const quiz = { id: crypto.randomUUID(), questionIndex, seatId, releaseId, expiresAt: Date.now() + QUIZ_LIFETIME_MS };
+    await this.ctx.storage.put('draw', { ...draw, quiz });
+    const { type, prompt, options } = QUIZ_QUESTIONS[questionIndex];
+    return json({ code: 'QUIZ_REQUIRED', quizId: quiz.id, question: { type, prompt, options } }, 409);
+  }
 }
 
 function readEmail(value) {

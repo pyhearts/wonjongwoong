@@ -367,6 +367,19 @@
       overflow: hidden;
       clip-path: inset(50%);
     }
+    #claim-quiz { min-width: 0; margin: 0 0 12px; border: 0; }
+    #claim-question { margin-bottom: 10px; font-weight: 700; }
+    #claim-quiz-options label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--green-dim);
+      cursor: pointer;
+    }
+    #claim-quiz-options input { width: auto; margin: 0; accent-color: var(--green); }
+    #claim-quiz-options label:focus-within { outline: 2px solid var(--green); }
+    #claim-quiz-options[data-type="ox"] { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .modal label { display: block; margin-bottom: 5px; }
     .modal input[type="color"] { height: 42px; padding: 4px; cursor: pointer; }
 
@@ -580,6 +593,12 @@
     <h2 id="claim-title">좌석 신청</h2>
     <div id="claim-check"></div>
     <p id="claim-status" role="status"></p>
+    <fieldset id="claim-quiz" hidden disabled>
+      <legend id="claim-question"></legend>
+      <label for="claim-quiz-answer" id="claim-quiz-answer-label">답 입력</label>
+      <input id="claim-quiz-answer" name="quizAnswer" type="text" maxlength="80" autocomplete="off" disabled>
+      <div id="claim-quiz-options"></div>
+    </fieldset>
     <div class="modal-error" id="claim-error" role="alert"></div>
     <div class="modal-btns">
       <button type="submit" class="btn btn-start" id="submit-claim" disabled><span>신청</span></button>
@@ -843,7 +862,9 @@
     if (!res.ok) {
       throw Object.assign(new Error(data.error || "요청에 실패했습니다. 다시 시도하세요."), {
         status: res.status,
-        code: data.code
+        code: data.code,
+        quizId: data.quizId,
+        question: data.question
       });
     }
     return data;
@@ -1145,7 +1166,7 @@
     byId("claim-modal").showModal();
 
     const updateVerification = (token, message, inProgress) => {
-      if (pendingSeat === selection && !claimInProgress) setClaimToken(token, message, inProgress);
+      if (pendingSeat === selection && !selection.quizId && !claimInProgress) setClaimToken(token, message, inProgress);
     };
 
     try {
@@ -1200,6 +1221,7 @@
     pendingSeat = null;
     if (claimWidget !== null) window.turnstile.remove(claimWidget);
     claimWidget = null;
+    clearClaimQuiz();
     setClaimToken("");
     byId("claim-modal").close();
   }
@@ -1207,12 +1229,56 @@
   function showClaimUpdate() {
     if (claimWidget !== null) window.turnstile.remove(claimWidget);
     claimWidget = null;
+    if (pendingSeat) pendingSeat.quizId = null;
+    clearClaimQuiz();
     setClaimToken("");
     byId("submit-claim").hidden = true;
     byId("claim-error").textContent = "사이트가 업데이트되었습니다. 새로고침 후 다시 신청해 주세요.";
     const reloadButton = byId("reload-claim-page");
     reloadButton.hidden = false;
     reloadButton.focus();
+  }
+
+  function clearClaimQuiz() {
+    const quiz = byId("claim-quiz");
+    quiz.hidden = true;
+    quiz.disabled = true;
+    byId("claim-quiz-options").replaceChildren();
+    byId("claim-quiz-answer").value = "";
+    byId("submit-claim").firstElementChild.textContent = "신청";
+  }
+
+  function showClaimQuiz(selection, { quizId, question }) {
+    selection.quizId = quizId;
+    if (claimWidget !== null) window.turnstile.remove(claimWidget);
+    claimWidget = null;
+    setClaimToken("");
+
+    byId("claim-question").textContent = question.prompt;
+    const textAnswer = byId("claim-quiz-answer");
+    const options = byId("claim-quiz-options");
+    const useText = question.type === "text";
+    textAnswer.hidden = !useText;
+    textAnswer.disabled = !useText;
+    textAnswer.required = useText;
+    byId("claim-quiz-answer-label").hidden = !useText;
+    options.hidden = useText;
+    options.dataset.type = question.type;
+    for (const option of question.options ?? []) {
+      const label = document.createElement("label");
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "quizAnswer";
+      radio.value = option;
+      radio.required = true;
+      label.append(radio, option);
+      options.appendChild(label);
+    }
+    const quiz = byId("claim-quiz");
+    quiz.disabled = false;
+    quiz.hidden = false;
+    byId("submit-claim").firstElementChild.textContent = "답 제출";
+    (useText ? textAnswer : options.querySelector("input"))?.focus();
   }
 
   byId("reload-claim-page").addEventListener("click", () => window.location.reload());
@@ -1231,24 +1297,35 @@
   byId("claim-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const selection = pendingSeat;
-    if (!selection || !claimToken || claimInProgress) return;
-    const { seatId, user } = selection;
+    if (!selection || (!claimToken && !selection.quizId) || claimInProgress) return;
+    const { seatId, user, quizId } = selection;
     if (!isActive || seats[seatId]) {
       byId("claim-error").textContent = isActive ? "이미 신청된 좌석입니다." : "게임이 진행 중일 때 신청할 수 있습니다.";
       return;
     }
-    if (Date.now() - lastClaimTime < 1000) {
+    if (!quizId && Date.now() - lastClaimTime < 1000) {
       byId("claim-error").textContent = "잠시 후 다시 신청하세요.";
       return;
     }
-    lastClaimTime = Date.now();
-    const turnstileToken = claimToken;
+    const body = { seatId, releaseId: pageReleaseId };
+    if (quizId) {
+      const answer = new FormData(event.currentTarget).get("quizAnswer");
+      if (typeof answer !== "string" || !answer.trim()) {
+        byId("claim-error").textContent = "답을 입력하거나 보기를 골라 주세요.";
+        return;
+      }
+      Object.assign(body, { quizId, answer });
+      byId("claim-quiz").disabled = true;
+    } else {
+      lastClaimTime = Date.now();
+      body.turnstileToken = claimToken;
+    }
     claimInProgress = true;
     setClaimToken("", "좌석을 신청하는 중…", true);
     byId("cancel-claim").disabled = true;
     byId("claim-error").textContent = "";
     try {
-      await accountRequest(user, "/claim", "POST", { seatId, turnstileToken, releaseId: pageReleaseId });
+      await accountRequest(user, "/claim", "POST", body);
       if (pendingSeat !== selection) return;
       closeClaimModal();
       byId("account-notice").textContent = `${seatId + 1}번 좌석을 신청했습니다.`;
@@ -1258,10 +1335,20 @@
         showClaimUpdate();
         return;
       }
+      if (error.code === "QUIZ_REQUIRED") {
+        showClaimQuiz(selection, error);
+        return;
+      }
+      if (quizId) {
+        closeClaimModal();
+        byId("account-notice").textContent = error.message;
+        return;
+      }
       byId("claim-error").textContent = error.message;
     } finally {
       claimInProgress = false;
       byId("cancel-claim").disabled = false;
+      if (pendingSeat === selection && selection.quizId) byId("submit-claim").disabled = false;
     }
     if (pendingSeat === selection) {
       setClaimToken("", "", true);

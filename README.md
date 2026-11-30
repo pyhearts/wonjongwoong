@@ -49,7 +49,8 @@ requirements.txt  - 매크로 실행에 필요한 파이썬 패키지 목록
    wrangler secret put FIREBASE_SECRET --config ./wrangler.jsonc
    wrangler secret put TURNSTILE_SECRET_KEY --config ./wrangler.jsonc
    ```
-6. 프로젝트 폴더에서 다음 명령으로 배포하세요. `--config`는 상위 폴더에 Wrangler 설정이 있어도 이 프로젝트의 설정을 사용합니다.
+6. 프로젝트 폴더에서 배포하세요. 아래 명령은 이 프로젝트의 Wrangler 설정을 사용하며 퀴즈 상태를
+   저장할 Durable Object를 등록합니다.
    ```bash
    wrangler deploy --config ./wrangler.jsonc
    ```
@@ -65,6 +66,9 @@ requirements.txt  - 매크로 실행에 필요한 파이썬 패키지 목록
 
 참가자는 로그인한 뒤 계정 설정에서 닉네임과 좌석 색상을 저장하고, 좌석별로 Turnstile 확인을
 거쳐 신청합니다. 닉네임과 색상 변경은 이후 신청하는 좌석부터 적용됩니다.
+현재 게임에서 같은 계정으로 5회 예약에 성공한 참가자는 다음 예약마다 1/3 확률로 주관식, OX,
+5지선다 중 한 문제를 받습니다. 취소하거나 틀리면 새로 신청할 때 문제를 다시 뽑습니다. 퀴즈 대상
+판정은 다음 예약에 성공할 때까지 유지됩니다.
 Worker는 로그인 직후 계정 설정을 불러올 때와 좌석 신청이 성공했을 때 Firebase에서 확인한 이메일을
 `participantEmails`에 저장합니다. 기존 참가자는 다시 로그인하거나 현재 로그인 상태로 페이지를
 새로고침하면 저장됩니다. 리더보드 이메일 API는 관리자 인증을 거쳐 현재 좌석 참가자의 이메일만 반환합니다.
