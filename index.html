@@ -354,29 +354,18 @@
     }
     #claim-title { margin-bottom: 14px; }
     #claim-check { display: flex; justify-content: center; }
-    #claim-loading {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
+    #claim-status {
       color: #a1c6a9;
       font-size: 0.85rem;
+      text-align: center;
     }
-    #claim-loading.is-loading, #claim-loading:has(span:not(:empty)) { margin: 8px 0; }
-    #claim-loading .visually-hidden { position: absolute; clip-path: inset(50%); }
-    #claim-loading.is-loading::before {
-      content: "";
-      width: 18px;
-      height: 18px;
-      flex: none;
-      border: 2px solid var(--green-dark);
-      border-top-color: var(--green);
-      border-radius: 50%;
-      animation: claim-spin 0.75s linear infinite;
-    }
-    @keyframes claim-spin { to { transform: rotate(360deg); } }
-    @media (prefers-reduced-motion: reduce) {
-      #claim-loading.is-loading::before { animation: none; }
+    #claim-status:not(:empty):not(.visually-hidden) { margin: 8px 0; }
+    #claim-status.visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
     }
     .modal label { display: block; margin-bottom: 5px; }
     .modal input[type="color"] { height: 42px; padding: 4px; cursor: pointer; }
@@ -591,7 +580,7 @@
   <form id="claim-form">
     <h2 id="claim-title">좌석 신청</h2>
     <div id="claim-check"></div>
-    <p id="claim-loading" role="status"><span id="claim-status-message"></span></p>
+    <p id="claim-status" role="status"></p>
     <div class="modal-error" id="claim-error" role="alert"></div>
     <div class="modal-btns">
       <button type="submit" class="btn btn-start" id="submit-claim" disabled><span>신청</span></button>
@@ -676,6 +665,7 @@
   let adminVerification = null;
   let adminAction = null;
   const adminActionPendingMessage = "게임 상태를 변경하는 중…";
+  const adminUpdateMessage = "사이트가 업데이트되어 관리자 권한이 해제되었습니다. 새로고침 후 다시 인증해 주세요.";
   const byId = (id) => document.getElementById(id);
   const pageReleaseId = document.querySelector('meta[name="release-id"]').content;
   const adminButtons = document.querySelectorAll("[data-admin-action]");
@@ -834,10 +824,14 @@
     }
   }
 
-  async function accountRequest(user, path, method, body, { adminToken, signal } = {}) {
+  async function accountRequest(user, path, method, body, { adminToken, adminSessionProof, signal } = {}) {
     const idToken = await user.getIdToken();
     const headers = { Authorization: `Bearer ${idToken}` };
-    if (adminToken) headers["X-Admin-Token"] = adminToken;
+    if (adminToken) {
+      headers["X-Admin-Token"] = adminToken;
+      headers["X-Release-Id"] = pageReleaseId;
+    }
+    if (adminSessionProof) headers["X-Admin-Session"] = adminSessionProof;
     if (body) headers["Content-Type"] = "application/json";
     const res = await fetch(path, { method, headers, body: body && JSON.stringify(body), signal });
     const data = await res.json().catch(() => ({}));
@@ -1145,8 +1139,8 @@
     setClaimToken("", "", true);
     byId("claim-modal").showModal();
 
-    const updateVerification = (token, message, loading) => {
-      if (pendingSeat === selection && !claimInProgress) setClaimToken(token, message, loading);
+    const updateVerification = (token, message, inProgress) => {
+      if (pendingSeat === selection && !claimInProgress) setClaimToken(token, message, inProgress);
     };
 
     try {
@@ -1188,15 +1182,12 @@
     }
   }
 
-  function setClaimToken(token, message = "", loading = false) {
+  function setClaimToken(token, message = "", inProgress = false) {
     claimToken = token;
-    const status = byId("claim-loading");
-    const statusMessage = byId("claim-status-message");
-    const verificationLoading = loading && !message;
-    const announcement = verificationLoading ? "사람 확인 중…" : message;
-    statusMessage.classList.toggle("visually-hidden", verificationLoading);
-    if (statusMessage.textContent !== announcement) statusMessage.textContent = announcement;
-    status.classList.toggle("is-loading", loading);
+    const status = byId("claim-status");
+    const announcement = inProgress && !message ? "사람 확인 중…" : message;
+    status.classList.toggle("visually-hidden", inProgress);
+    if (status.textContent !== announcement) status.textContent = announcement;
     byId("submit-claim").disabled = claimInProgress || !token;
   }
 
@@ -1314,6 +1305,8 @@
     if (session) {
       clearInterval(session.clock);
       clearInterval(session.emailClock);
+      clearInterval(session.releaseClock);
+      session.releaseRequest?.abort();
       cancelLeaderboardEmailRequest(session);
       session.emails.clear();
       renderLeaderboard();
@@ -1328,12 +1321,39 @@
     renderAdminControls();
   }
 
+  function lockAdminAfterUpdate() {
+    lockAdmin(adminUpdateMessage);
+    byId("account-notice").textContent = adminUpdateMessage;
+  }
+
+  async function checkAdminRelease() {
+    const session = currentAdminSession();
+    if (!session || document.hidden || session.releaseRequest) return;
+    const request = new AbortController();
+    session.releaseRequest = request;
+    const timeout = setTimeout(() => request.abort(), 5000);
+    try {
+      const res = await fetch("/config", { cache: "no-store", signal: request.signal });
+      if (!res.ok) return;
+      const { releaseId } = await res.json();
+      if (currentAdminSession() === session && releaseId && releaseId !== pageReleaseId) lockAdminAfterUpdate();
+    } catch {
+      // A connection failure does not establish that the site has updated.
+    } finally {
+      clearTimeout(timeout);
+      session.releaseRequest = null;
+    }
+  }
+
   byId("lock-admin").addEventListener("click", () => {
     lockAdmin();
     byId("admin-password").focus();
   });
   window.addEventListener("pagehide", () => lockAdmin());
-  document.addEventListener("visibilitychange", updateAdminClock);
+  document.addEventListener("visibilitychange", () => {
+    updateAdminClock();
+    checkAdminRelease();
+  });
 
   byId("admin-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1358,27 +1378,33 @@
 
       const startedAt = performance.now();
       const wallStartedAt = Date.now();
-      const { expiresAt, serverTime } = await accountRequest(user, "/admin/verify", "POST", undefined, { adminToken: token });
+      const { expiresAt, serverTime, adminSessionProof } = await accountRequest(user, "/admin/verify", "POST", undefined, { adminToken: token });
       if (verification.cancelled || auth.currentUser !== user) return;
 
       const lifetime = expiresAt - serverTime;
+      if (!adminSessionProof) throw new Error("관리자 인증을 확인하지 못했습니다. 새로고침 후 다시 인증해 주세요.");
       if (!Number.isFinite(lifetime) || lifetime <= performance.now() - startedAt || lifetime > 600_000) {
         throw new Error("관리자 인증 시간을 확인하지 못했습니다. 다시 인증해 주세요.");
       }
       adminSession = {
-        user, token, deadline: startedAt + lifetime, wallDeadline: wallStartedAt + lifetime,
+        user, token, adminSessionProof, deadline: startedAt + lifetime, wallDeadline: wallStartedAt + lifetime,
         clock: setInterval(updateAdminClock, 1000),
         emailClock: setInterval(() => { if (!document.hidden) refreshLeaderboardEmails(true); }, 20_000),
+        releaseClock: setInterval(checkAdminRelease, 5000), releaseRequest: null,
         emails: new Map(), rosterKey: null, emailError: "", emailTimer: null, emailRequest: null
       };
       updateAdminClock();
+      checkAdminRelease();
       refreshLeaderboardEmails();
       renderLeaderboard();
     } catch (error) {
       if (!verification.cancelled && auth.currentUser === user) {
-        byId("admin-error").textContent = error.code?.startsWith("auth/")
-          ? "관리자 비밀번호를 확인한 뒤 다시 시도해 주세요."
-          : error.message;
+        if (error.code === "UPDATE_REQUIRED") lockAdminAfterUpdate();
+        else {
+          byId("admin-error").textContent = error.code?.startsWith("auth/")
+            ? "관리자 비밀번호를 확인한 뒤 다시 시도해 주세요."
+            : error.message;
+        }
       }
     } finally {
       adminVerification = null;
@@ -1423,13 +1449,17 @@
     session.emailRequest = request;
     try {
       const { emails } = await accountRequest(session.user, "/admin/leaderboard-emails", "GET", undefined, {
-        adminToken: session.token, signal: request.signal
+        adminToken: session.token, adminSessionProof: session.adminSessionProof, signal: request.signal
       });
       if (currentAdminSession() !== session || session.emailRequest !== request) return;
       session.emails = new Map(emails.filter(({ uid }) => roster.has(uid)).map(({ uid, email }) => [uid, email]));
       session.emailError = "";
     } catch (error) {
       if (currentAdminSession() !== session || session.emailRequest !== request) return;
+      if (error.code === "UPDATE_REQUIRED") {
+        lockAdminAfterUpdate();
+        return;
+      }
       if (error.status === 403) {
         lockAdmin("관리자 인증이 만료되었습니다. 다시 인증해 주세요.");
         return;
@@ -1484,12 +1514,18 @@
     renderAdminControls();
     byId("account-notice").textContent = adminActionPendingMessage;
     try {
-      await accountRequest(session.user, `/${action}`, "POST", undefined, { adminToken: session.token });
+      await accountRequest(session.user, `/${action}`, "POST", undefined, {
+        adminToken: session.token, adminSessionProof: session.adminSessionProof
+      });
       if (currentAdminSession() !== session) return;
       const messages = { start: "게임을 시작했습니다.", stop: "게임을 중지했습니다.", reset: "좌석을 모두 초기화했습니다." };
       byId("account-notice").textContent = messages[action];
     } catch (error) {
       if (currentAdminSession() !== session) return;
+      if (error.code === "UPDATE_REQUIRED") {
+        lockAdminAfterUpdate();
+        return;
+      }
       if (error.status === 403) lockAdmin("관리자 인증이 만료되었습니다. 다시 인증해 주세요.");
       byId("account-notice").textContent = error.message;
     } finally {

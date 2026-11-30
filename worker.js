@@ -27,7 +27,7 @@ export default {
       }
       if ((request.method === 'POST' && (url.pathname === '/admin/verify' || Object.hasOwn(ADMIN_ACTIONS, url.pathname))) ||
           (request.method === 'GET' && url.pathname === '/admin/leaderboard-emails')) {
-        return await handleAdmin(request, env, url.pathname);
+        return await handleAdmin(request, env, url.pathname, releaseId);
       }
     } catch {
       return error('서버에서 처리하지 못했습니다. 잠시 후 다시 시도하세요.', 500);
@@ -77,22 +77,48 @@ async function authenticate(idToken, env) {
   };
 }
 
-async function handleAdmin(request, env, path) {
+async function handleAdmin(request, env, path, releaseId) {
+  if (!releaseId) return error('사이트 버전을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.', 503);
+  if (request.headers.get('X-Release-Id') !== releaseId) {
+    return json({ code: 'UPDATE_REQUIRED', error: '사이트가 업데이트되었습니다. 새로고침 후 다시 인증해 주세요.' }, 403);
+  }
+
   const userToken = bearerToken(request);
   const adminToken = request.headers.get('X-Admin-Token');
-  if (!userToken || !adminToken) return error('관리자 인증이 필요합니다.', 403);
-  if (!env.ADMIN_UID) return error('관리자 계정 설정이 필요합니다.', 503);
+  const proof = request.headers.get('X-Admin-Session');
+  const verifying = path === '/admin/verify';
+  if (!userToken || !adminToken || (!verifying && !/^[A-Za-z0-9+/]{43}=$/.test(proof))) {
+    return error('관리자 인증이 필요합니다.', 403);
+  }
+  if (!env.ADMIN_UID || !env.FIREBASE_SECRET) return error('관리자 계정 설정이 필요합니다.', 503);
+
+  const releaseTime = Date.parse(env.CF_VERSION_METADATA.timestamp);
+  if (!Number.isFinite(releaseTime)) return error('사이트 버전을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.', 503);
 
   const [user, admin] = await Promise.all([authenticate(userToken, env), authenticate(adminToken, env)]);
   const now = Date.now();
   const authTime = admin?.authTime * 1000;
   const expiresAt = authTime + ADMIN_AUTH_DURATION_MS;
   if (user?.provider !== 'google.com' || admin?.provider !== 'password' || admin.uid !== env.ADMIN_UID ||
-      !Number.isInteger(admin.authTime) || authTime <= 0 || authTime > now || expiresAt <= now) {
+      !Number.isInteger(admin.authTime) || authTime <= 0 || authTime > now || expiresAt <= now ||
+      admin.authTime < Math.floor(releaseTime / 1000)) {
     return error('관리자 인증이 필요합니다.', 403);
   }
 
-  if (path === '/admin/verify') return json({ expiresAt, serverTime: now });
+  const encoder = new TextEncoder();
+  const signingKey = await crypto.subtle.importKey('raw', encoder.encode(env.FIREBASE_SECRET),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  const sessionData = encoder.encode(JSON.stringify(['admin-session', releaseId, user.uid, adminToken]));
+  if (verifying) {
+    const signature = await crypto.subtle.sign('HMAC', signingKey, sessionData);
+    const adminSessionProof = btoa(String.fromCharCode(...new Uint8Array(signature)));
+    return json({ expiresAt, serverTime: now, adminSessionProof });
+  }
+  const signature = Uint8Array.from(atob(proof), char => char.charCodeAt(0));
+  if (!await crypto.subtle.verify('HMAC', signingKey, signature, sessionData)) {
+    return error('관리자 인증이 필요합니다.', 403);
+  }
+
   if (path === '/admin/leaderboard-emails') return await handleLeaderboardEmails(env, expiresAt);
 
   const result = await fetch(databaseUrl(env), jsonRequest('PATCH', ADMIN_ACTIONS[path]));
