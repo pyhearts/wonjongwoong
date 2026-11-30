@@ -430,7 +430,7 @@
     #profile-status { min-height: 1.3em; font-size: 0.85rem; }
     .admin-settings { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--green-dim); }
     .admin-settings h3 { margin-bottom: 8px; font-size: 1rem; }
-    #admin-status, #admin-time { margin-bottom: 8px; color: #a1c6a9; font-size: 0.85rem; }
+    #admin-status { margin-bottom: 8px; color: #a1c6a9; font-size: 0.85rem; }
     #admin-status:empty, #admin-error:empty { display: none; }
 
     .modal-error {
@@ -570,7 +570,6 @@
       <button type="submit" class="btn btn-start account-button" id="verify-admin"><span>인증하기</span></button>
     </form>
     <p id="admin-status" role="status"></p>
-    <p id="admin-time" hidden></p>
     <p class="modal-error" id="admin-error" role="alert"></p>
     <button type="button" class="btn btn-cancel account-button" id="lock-admin" hidden><span>관리자 잠금</span></button>
   </section>
@@ -663,8 +662,10 @@
   let lastClaimTime = 0;
   let adminSession = null;
   let adminVerification = null;
+  let adminSignOut = null;
   let adminAction = null;
   const adminActionPendingMessage = "게임 상태를 변경하는 중…";
+  const adminAuthRequiredMessage = "관리자 인증이 해제되었습니다. 다시 인증해 주세요.";
   const adminUpdateMessage = "사이트가 업데이트되어 관리자 권한이 해제되었습니다. 새로고침 후 다시 인증해 주세요.";
   const byId = (id) => document.getElementById(id);
   const pageReleaseId = document.querySelector('meta[name="release-id"]').content;
@@ -824,10 +825,14 @@
     }
   }
 
-  async function accountRequest(user, path, method, body, { adminToken, adminSessionProof, signal } = {}) {
+  async function accountRequest(user, path, method, body, { adminUser, adminSessionProof, signal } = {}) {
     const idToken = await user.getIdToken();
     const headers = { Authorization: `Bearer ${idToken}` };
-    if (adminToken) {
+    if (adminUser) {
+      const adminToken = await adminUser.getIdToken();
+      if (adminAuth.currentUser !== adminUser || (adminSessionProof && currentAdminSession()?.adminUser !== adminUser)) {
+        throw new Error(adminAuthRequiredMessage);
+      }
       headers["X-Admin-Token"] = adminToken;
       headers["X-Release-Id"] = pageReleaseId;
     }
@@ -1264,12 +1269,8 @@
     }
   });
 
-  function remainingAdminTime(session) {
-    return Math.min(session.deadline - performance.now(), session.wallDeadline - Date.now());
-  }
-
   function currentAdminSession() {
-    if (!adminSession || signingOut || adminSession.user !== auth.currentUser || remainingAdminTime(adminSession) <= 0) return null;
+    if (!adminSession || signingOut || adminSession.user !== auth.currentUser || adminSession.adminUser !== adminAuth.currentUser) return null;
     return adminSession;
   }
 
@@ -1283,19 +1284,14 @@
     byId("admin-password").disabled = !!adminVerification;
     byId("verify-admin").disabled = !!adminVerification;
     byId("lock-admin").hidden = !session;
-    byId("admin-time").hidden = !session;
     byId("admin-status").textContent = session ? "관리자 인증 완료" : adminVerification ? "관리자 인증 중…" : "";
   }
 
-  function updateAdminClock() {
-    if (!adminSession) return;
-    const session = currentAdminSession();
-    if (!session) {
-      lockAdmin("관리자 인증이 만료되었습니다. 다시 인증해 주세요.");
-      return;
+  function signOutAdminAccount() {
+    if (adminAuth.currentUser && !adminSignOut) {
+      adminSignOut = signOut(adminAuth).catch(() => {}).finally(() => { adminSignOut = null; });
     }
-    const seconds = Math.ceil(remainingAdminTime(session) / 1000);
-    byId("admin-time").textContent = `남은 시간 ${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
+    return adminSignOut;
   }
 
   function lockAdmin(message = "") {
@@ -1303,7 +1299,7 @@
     const session = adminSession;
     adminSession = null;
     if (session) {
-      clearInterval(session.clock);
+      signOutAdminAccount();
       clearInterval(session.emailClock);
       clearInterval(session.releaseClock);
       session.releaseRequest?.abort();
@@ -1316,7 +1312,6 @@
       byId("account-notice").textContent = message;
     }
     byId("admin-password").value = "";
-    byId("admin-time").textContent = "";
     byId("admin-error").textContent = message;
     renderAdminControls();
   }
@@ -1349,11 +1344,11 @@
     lockAdmin();
     byId("admin-password").focus();
   });
-  window.addEventListener("pagehide", () => lockAdmin());
-  document.addEventListener("visibilitychange", () => {
-    updateAdminClock();
-    checkAdminRelease();
+  onAuthStateChanged(adminAuth, () => {
+    if (adminSession && adminSession.adminUser !== adminAuth.currentUser) lockAdmin(adminAuthRequiredMessage);
   });
+  window.addEventListener("pagehide", () => lockAdmin());
+  document.addEventListener("visibilitychange", checkAdminRelease);
 
   byId("admin-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1367,33 +1362,20 @@
     adminVerification = verification;
     renderAdminControls();
     try {
-      let token;
-      try {
-        const credential = await signInWithEmailAndPassword(adminAuth, ADMIN_EMAIL, password);
-        token = await credential.user.getIdToken();
-      } finally {
-        if (adminAuth.currentUser) await signOut(adminAuth);
-      }
+      await adminSignOut;
       if (verification.cancelled || auth.currentUser !== user) return;
-
-      const startedAt = performance.now();
-      const wallStartedAt = Date.now();
-      const { expiresAt, serverTime, adminSessionProof } = await accountRequest(user, "/admin/verify", "POST", undefined, { adminToken: token });
+      const { user: adminUser } = await signInWithEmailAndPassword(adminAuth, ADMIN_EMAIL, password);
       if (verification.cancelled || auth.currentUser !== user) return;
+      const { adminSessionProof } = await accountRequest(user, "/admin/verify", "POST", undefined, { adminUser });
+      if (verification.cancelled || auth.currentUser !== user || adminAuth.currentUser !== adminUser) return;
 
-      const lifetime = expiresAt - serverTime;
       if (!adminSessionProof) throw new Error("관리자 인증을 확인하지 못했습니다. 새로고침 후 다시 인증해 주세요.");
-      if (!Number.isFinite(lifetime) || lifetime <= performance.now() - startedAt || lifetime > 600_000) {
-        throw new Error("관리자 인증 시간을 확인하지 못했습니다. 다시 인증해 주세요.");
-      }
       adminSession = {
-        user, token, adminSessionProof, deadline: startedAt + lifetime, wallDeadline: wallStartedAt + lifetime,
-        clock: setInterval(updateAdminClock, 1000),
+        user, adminUser, adminSessionProof,
         emailClock: setInterval(() => { if (!document.hidden) refreshLeaderboardEmails(true); }, 20_000),
         releaseClock: setInterval(checkAdminRelease, 5000), releaseRequest: null,
         emails: new Map(), rosterKey: null, emailError: "", emailTimer: null, emailRequest: null
       };
-      updateAdminClock();
       checkAdminRelease();
       refreshLeaderboardEmails();
       renderLeaderboard();
@@ -1407,6 +1389,7 @@
         }
       }
     } finally {
+      if (!adminSession) await signOutAdminAccount();
       adminVerification = null;
       renderAdminControls();
       if (!verification.cancelled && byId("profile-modal").open) {
@@ -1449,7 +1432,7 @@
     session.emailRequest = request;
     try {
       const { emails } = await accountRequest(session.user, "/admin/leaderboard-emails", "GET", undefined, {
-        adminToken: session.token, adminSessionProof: session.adminSessionProof, signal: request.signal
+        adminUser: session.adminUser, adminSessionProof: session.adminSessionProof, signal: request.signal
       });
       if (currentAdminSession() !== session || session.emailRequest !== request) return;
       session.emails = new Map(emails.filter(({ uid }) => roster.has(uid)).map(({ uid, email }) => [uid, email]));
@@ -1461,7 +1444,7 @@
         return;
       }
       if (error.status === 403) {
-        lockAdmin("관리자 인증이 만료되었습니다. 다시 인증해 주세요.");
+        lockAdmin(adminAuthRequiredMessage);
         return;
       }
       session.emailError = error.message || "참가자 이메일을 불러오지 못했습니다.";
@@ -1515,7 +1498,7 @@
     byId("account-notice").textContent = adminActionPendingMessage;
     try {
       await accountRequest(session.user, `/${action}`, "POST", undefined, {
-        adminToken: session.token, adminSessionProof: session.adminSessionProof
+        adminUser: session.adminUser, adminSessionProof: session.adminSessionProof
       });
       if (currentAdminSession() !== session) return;
       const messages = { start: "게임을 시작했습니다.", stop: "게임을 중지했습니다.", reset: "좌석을 모두 초기화했습니다." };
@@ -1526,7 +1509,7 @@
         lockAdminAfterUpdate();
         return;
       }
-      if (error.status === 403) lockAdmin("관리자 인증이 만료되었습니다. 다시 인증해 주세요.");
+      if (error.status === 403) lockAdmin(adminAuthRequiredMessage);
       byId("account-notice").textContent = error.message;
     } finally {
       adminAction = null;

@@ -9,7 +9,7 @@ import pyperclip
 from PIL import Image, ImageDraw
 
 # ⚠️ 본인이 배포한 사이트 주소로 바꿔서 사용하세요 (Cloudflare Workers 배포 후 발급되는 주소)
-SITE_URL  = "https://YOUR-WORKER-SUBDOMAIN.workers.dev/"
+SITE_URL  = "https://macro-classroom.wonjongwoongbabu.workers.dev/"
 BASE_SIZE = 28
 BG_COLOR     = (10, 26, 10)
 BORDER_COLOR = (0, 204, 51)

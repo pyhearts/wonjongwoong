@@ -7,7 +7,6 @@ const ADMIN_ACTIONS = {
 };
 const SEAT_COUNT = 1000;
 const CLAIM_ACTION = 'seat_claim';
-const ADMIN_AUTH_DURATION_MS = 10 * 60 * 1000;
 const PARTICIPANT_EMAILS_PATH = 'participantEmails';
 
 export default {
@@ -96,37 +95,36 @@ async function handleAdmin(request, env, path, releaseId) {
   if (!Number.isFinite(releaseTime)) return error('사이트 버전을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.', 503);
 
   const [user, admin] = await Promise.all([authenticate(userToken, env), authenticate(adminToken, env)]);
-  const now = Date.now();
-  const authTime = admin?.authTime * 1000;
-  const expiresAt = authTime + ADMIN_AUTH_DURATION_MS;
+  const authTime = admin?.authTime;
   if (user?.provider !== 'google.com' || admin?.provider !== 'password' || admin.uid !== env.ADMIN_UID ||
-      !Number.isInteger(admin.authTime) || authTime <= 0 || authTime > now || expiresAt <= now ||
-      admin.authTime < Math.floor(releaseTime / 1000)) {
+      !Number.isInteger(authTime) || authTime <= 0 || authTime * 1000 > Date.now() ||
+      authTime < Math.floor(releaseTime / 1000)) {
     return error('관리자 인증이 필요합니다.', 403);
   }
 
   const encoder = new TextEncoder();
   const signingKey = await crypto.subtle.importKey('raw', encoder.encode(env.FIREBASE_SECRET),
     { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-  const sessionData = encoder.encode(JSON.stringify(['admin-session', releaseId, user.uid, adminToken]));
+  // Firebase keeps auth_time stable when it refreshes an ID token.
+  const sessionData = encoder.encode(JSON.stringify(['admin-session', releaseId, user.uid, user.authTime, admin.uid, authTime]));
   if (verifying) {
     const signature = await crypto.subtle.sign('HMAC', signingKey, sessionData);
     const adminSessionProof = btoa(String.fromCharCode(...new Uint8Array(signature)));
-    return json({ expiresAt, serverTime: now, adminSessionProof });
+    return json({ adminSessionProof });
   }
   const signature = Uint8Array.from(atob(proof), char => char.charCodeAt(0));
   if (!await crypto.subtle.verify('HMAC', signingKey, signature, sessionData)) {
     return error('관리자 인증이 필요합니다.', 403);
   }
 
-  if (path === '/admin/leaderboard-emails') return await handleLeaderboardEmails(env, expiresAt);
+  if (path === '/admin/leaderboard-emails') return await handleLeaderboardEmails(env);
 
   const result = await fetch(databaseUrl(env), jsonRequest('PATCH', ADMIN_ACTIONS[path]));
   if (!result.ok) return error('게임 상태를 변경하지 못했습니다.', 502);
   return json({ success: true });
 }
 
-async function handleLeaderboardEmails(env, expiresAt) {
+async function handleLeaderboardEmails(env) {
   const message = '참가자 이메일을 불러오지 못했습니다.';
 
   try {
@@ -151,7 +149,6 @@ async function handleLeaderboardEmails(env, expiresAt) {
         if (email) emails.push({ uid, email });
       }
     }
-    if (Date.now() >= expiresAt) return error('관리자 인증이 만료되었습니다.', 403);
     return json({ emails });
   } catch {
     return error(message, 502);
