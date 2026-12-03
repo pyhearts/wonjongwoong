@@ -678,7 +678,6 @@
   let claimToken = "";
   let claimWidget = null;
   let turnstileAssets = null;
-  let lastClaimTime = 0;
   let adminSession = null;
   let adminVerification = null;
   let adminSignOut = null;
@@ -1303,10 +1302,6 @@
       byId("claim-error").textContent = isActive ? "이미 신청된 좌석입니다." : "게임이 진행 중일 때 신청할 수 있습니다.";
       return;
     }
-    if (!quizId && Date.now() - lastClaimTime < 1000) {
-      byId("claim-error").textContent = "잠시 후 다시 신청하세요.";
-      return;
-    }
     const body = { seatId, releaseId: pageReleaseId };
     if (quizId) {
       const answer = new FormData(event.currentTarget).get("quizAnswer");
@@ -1317,7 +1312,6 @@
       Object.assign(body, { quizId, answer });
       byId("claim-quiz").disabled = true;
     } else {
-      lastClaimTime = Date.now();
       body.turnstileToken = claimToken;
     }
     claimInProgress = true;
