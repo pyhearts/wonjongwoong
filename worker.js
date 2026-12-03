@@ -9,16 +9,18 @@ const ADMIN_ACTIONS = {
 const SEAT_COUNT = 1000;
 const CLAIM_ACTION = 'seat_claim';
 const PARTICIPANT_EMAILS_PATH = 'participantEmails';
-const QUIZ_THRESHOLD = 5;
+const QUIZ_THRESHOLD = 0;
 const QUIZ_LIFETIME_MS = 2 * 60 * 1000;
 const QUIZ_RESTART = '좌석을 선택해 다시 신청해 주세요.';
 const QUIZ_QUESTIONS = [
   { type: 'text', prompt: '1 + 1은?', answers: ['2'] },
-  { type: 'text', prompt: '대한민국의 수도는?', answers: ['서울', '서울시', '서울특별시'] },
+  { type: 'text', prompt: 'abcd 다음 알파벳은?', answers: ['e'] },
+  { type: 'text', prompt: '대한민국의 수도', answers: ['서울', '서울시', '서울특별시'] },
   { type: 'ox', prompt: '1년은 12개월이다.', options: ['O', 'X'], answers: ['o'] },
   { type: 'ox', prompt: '4 + 4는 9이다.', options: ['O', 'X'], answers: ['x'] },
   { type: 'choice', prompt: '일주일은 며칠인가요?', options: ['3일', '5일', '6일', '7일', '10일'], answers: ['7일'] },
-  { type: 'choice', prompt: '다음 중 과일은 무엇인가요?', options: ['연필', '사과', '의자', '책', '신발'], answers: ['사과'] }
+  { type: 'choice', prompt: '다음 중 과일은?', options: ['연필', '사과', '의자', '책', '신발'], answers: ['사과'] },
+  { type: 'choice', prompt: '다음 중 신라면은?', options: ['상나라', '싱라면', '신라면', '너라면', '집가자'], answers: ['신라면'] }
 ];
 
 export default {
